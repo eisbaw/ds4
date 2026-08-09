@@ -4269,12 +4269,14 @@ static void tensor_expect_layout(
 static bool tensor_type_is_glm_dense_quant(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 ||
            type == DS4_TENSOR_Q4_K ||
+           type == DS4_TENSOR_Q5_K ||
            type == DS4_TENSOR_Q4_0;
 }
 
 static bool tensor_type_is_dense_quant(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 ||
            type == DS4_TENSOR_Q4_K ||
+           type == DS4_TENSOR_Q5_K ||
            type == DS4_TENSOR_Q4_0;
 }
 
@@ -21641,7 +21643,9 @@ static bool metal_graph_encode_decode_layer_phase(
     if (!resume_after_qkv) {
     bool qkv_pair_projected = resume_after_qa_kv_raw;
     if (!resume_after_qa_kv_raw && ok && qkv_rms_fused &&
-        g->cuda_qkv_pair && !metal_graph_use_reference_qkv_pair_proj()) {
+        g->cuda_qkv_pair && !metal_graph_use_reference_qkv_pair_proj() &&
+        layer->attn_q_a->type == DS4_TENSOR_Q8_0 &&
+        layer->attn_kv->type == DS4_TENSOR_Q8_0) {
         qkv_pair_projected = ds4_gpu_matmul_q8_0_pair_tensor(
                 metal_graph_qr(g),
                 metal_graph_kv_raw(g),
@@ -21655,20 +21659,37 @@ static bool metal_graph_encode_decode_layer_phase(
                 metal_graph_attn_norm(g),
                 1) != 0;
     }
-    if (!resume_after_qa_kv_raw && ok && !qkv_pair_projected) ok = ds4_gpu_matmul_q8_0_tensor(metal_graph_qr(g), model->map, model->size,
-                                                                     layer->attn_q_a->abs_offset,
+    if (!resume_after_qa_kv_raw && ok && !qkv_pair_projected && qkv_rms_fused &&
+        g->cuda_qkv_pair && !metal_graph_use_reference_qkv_pair_proj() &&
+        layer->attn_q_a->type == DS4_TENSOR_Q5_K &&
+        layer->attn_kv->type == DS4_TENSOR_Q5_K) {
+        qkv_pair_projected = ds4_gpu_matmul_q5_K_pair_tensor(
+                metal_graph_qr(g),
+                metal_graph_kv_raw(g),
+                model->map,
+                model->size,
+                layer->attn_q_a->abs_offset,
+                layer->attn_kv->abs_offset,
+                DS4_N_EMBD,
+                q_rank,
+                DS4_N_HEAD_DIM,
+                metal_graph_attn_norm(g),
+                1) != 0;
+    }
+    if (!resume_after_qa_kv_raw && ok && !qkv_pair_projected) ok = metal_graph_matmul_plain_tensor(metal_graph_qr(g), model,
+                                                                     layer->attn_q_a,
                                                                      DS4_N_EMBD, q_rank,
-                                                                     metal_graph_attn_norm(g), 1) != 0;
+                                                                     metal_graph_attn_norm(g), 1);
     if (ok) {
         metal_graph_debug_dump_tensor("q_lora", metal_graph_qr(g), q_rank, il, pos);
     }
     const bool kvnorm_dump = metal_graph_debug_wants("KVnorm", il, pos);
     bool kv_rope_fused = false;
     if (qkv_rms_fused) {
-        if (!resume_after_qa_kv_raw && ok && !qkv_pair_projected) ok = ds4_gpu_matmul_q8_0_tensor(metal_graph_kv_raw(g), model->map, model->size,
-                                                                         layer->attn_kv->abs_offset,
+        if (!resume_after_qa_kv_raw && ok && !qkv_pair_projected) ok = metal_graph_matmul_plain_tensor(metal_graph_kv_raw(g), model,
+                                                                         layer->attn_kv,
                                                                          DS4_N_EMBD, DS4_N_HEAD_DIM,
-                                                                         metal_graph_attn_norm(g), 1) != 0;
+                                                                         metal_graph_attn_norm(g), 1);
         if (ok) {
             metal_graph_debug_dump_tensor("KVraw", metal_graph_kv_raw(g), DS4_N_HEAD_DIM, il, pos);
         }
@@ -22455,6 +22476,14 @@ static bool metal_graph_encode_decode_layer_phase(
         layer->attn_output_b->type == DS4_TENSOR_Q8_0 &&
         !metal_graph_directional_steering_attn_enabled(g) &&
         !metal_graph_use_reference_attn_out_hc();
+    const bool fuse_attn_out_hc_q5k =
+        !cuda_tp_attn &&
+        g->tp_world < 2 &&
+        layer->attn_output_a->type == DS4_TENSOR_Q5_K &&
+        layer->attn_output_b->type == DS4_TENSOR_Q5_K &&
+        !metal_graph_directional_steering_attn_enabled(g) &&
+        !metal_graph_use_reference_attn_out_hc();
+    bool attn_hc_fused_q5k = false;
     const bool fuse_tp_attn_out_hc =
         cuda_tp_attn &&
         !metal_graph_use_reference_attn_out_hc() &&
@@ -22635,7 +22664,22 @@ static bool metal_graph_encode_decode_layer_phase(
                                                           0,
                                                           n_groups,
                                                           metal_graph_heads(g));
-        if (ok) ok = metal_graph_matmul_dense_quant_tensor(attn_out_dst,
+        if (ok && fuse_attn_out_hc_q5k) {
+            ok = ds4_gpu_matmul_q5_K_hc_expand_tensor(
+                    metal_graph_after_attn_hc(g),
+                    metal_graph_attn_out(g),
+                    model->map,
+                    model->size,
+                    layer->attn_output_b->abs_offset,
+                    (uint64_t)n_groups * rank,
+                    DS4_N_EMBD,
+                    metal_graph_attn_low(g),
+                    metal_graph_cur_hc(g),
+                    metal_graph_hc_split(g),
+                    DS4_N_EMBD,
+                    DS4_N_HC) != 0;
+            if (ok) attn_hc_fused_q5k = true;
+        } else if (ok) ok = metal_graph_matmul_dense_quant_tensor(attn_out_dst,
                                                            model,
                                                            layer->attn_output_b,
                                                            (uint64_t)n_groups * rank,
@@ -22687,7 +22731,7 @@ static bool metal_graph_encode_decode_layer_phase(
     if (ok && metal_graph_directional_steering_attn_enabled(g)) {
         ok = metal_graph_apply_directional_steering_attn(g, metal_graph_attn_out(g), il, 1);
     }
-    if (ok && !fuse_attn_out_hc && !cuda_tp_attn_hc_fused) {
+    if (ok && !fuse_attn_out_hc && !cuda_tp_attn_hc_fused && !attn_hc_fused_q5k) {
         if (tp_attn_a) {
             ok = ds4_gpu_hc_expand_add_tensor(metal_graph_after_attn_hc(g), tp_attn_a, tp_attn_b,
                                                 metal_graph_cur_hc(g), metal_graph_hc_post(g), metal_graph_hc_comb(g),

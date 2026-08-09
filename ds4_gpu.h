@@ -598,6 +598,21 @@ int ds4_gpu_matmul_q8_0_pair_tensor(
         const ds4_gpu_tensor *x,
         uint64_t                n_tok);
 
+/* q5_K native fused qkv-pair: quantize the activation to q8_K once and project
+ * it against two q5_K weight matrices (q_a, kv). Mirrors the q8_0 pair. */
+int ds4_gpu_matmul_q5_K_pair_tensor(
+        ds4_gpu_tensor       *out0,
+        ds4_gpu_tensor       *out1,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight0_offset,
+        uint64_t                weight1_offset,
+        uint64_t                in_dim,
+        uint64_t                out0_dim,
+        uint64_t                out1_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok);
+
 /* Multi-row decode projections that preserve the one-row reduction order. */
 int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
         ds4_gpu_tensor       *out,
@@ -2583,6 +2598,23 @@ int ds4_gpu_shared_down_hc_expand_owned_q8_0_tensor(
         uint32_t                n_hc);
 
 int ds4_gpu_matmul_q8_0_hc_expand_tensor(
+        ds4_gpu_tensor       *out_hc,
+        ds4_gpu_tensor       *block_out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t                n_embd,
+        uint32_t                n_hc);
+
+/* q5_K native attn-output expand fused with the HC expansion (mirrors the
+ * q8_0 hc_expand). block_out receives the attn_output_b matmul; out_hc the
+ * fused HC expansion using split = [pre, post, comb]. */
+int ds4_gpu_matmul_q5_K_hc_expand_tensor(
         ds4_gpu_tensor       *out_hc,
         ds4_gpu_tensor       *block_out,
         const void             *model_map,

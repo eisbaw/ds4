@@ -60,6 +60,18 @@ typedef struct {
     uint8_t qs[CUDA_QK_K / 2];
 } cuda_block_q4_K;
 
+/* GGML q5_K superblock (256 elems, 176 bytes): d/dmin f16, 6-bit packed
+ * scales/mins (12 bytes), a high-bit plane qh (32 bytes), then low-4-bit
+ * quants qs (128 bytes). Field order/byte layout matches the host
+ * block_q5_K in ds4.c exactly. */
+typedef struct {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qh[CUDA_QK_K / 8];
+    uint8_t qs[CUDA_QK_K / 2];
+} cuda_block_q5_K;
+
 typedef struct {
     float d;
     int8_t qs[CUDA_QK_K];
@@ -16393,6 +16405,26 @@ __device__ __forceinline__ static int32_t dev_dot_q4_32(const uint8_t *qs, const
     return sum;
 }
 
+/* dp4a variant of the q5_K x q8_K 32-lane sub-block dot. Same as
+ * dev_dot_q4_32 (low-nibble int8x4 packed against the q8 activation via
+ * __dp4a) but folds the q5_K 5th-bit plane in: for sub-block index j and
+ * byte b, add 16 iff bit j of qh[b] is set. Done vectorised 4 bytes at a
+ * time so each dp4a lane holds a full 0..31 weight. Bit-exact vs the scalar
+ * 5th-bit loop (integer add is associative). */
+__device__ __forceinline__ static int32_t dev_dot_q5_32(
+        const uint8_t *ql, const uint8_t *qh, const int8_t *q8,
+        int shift, uint32_t jbit) {
+    int32_t sum = 0;
+    #pragma unroll
+    for (uint32_t i = 0; i < 32u; i += 4u) {
+        const int32_t v = (*(const int32_t *)(ql + i) >> shift) & 0x0f0f0f0f;
+        const uint32_t qh4 = *(const uint32_t *)(qh + i);
+        const int32_t h = (int32_t)(((qh4 >> jbit) & 0x01010101u) << 4);
+        sum = __dp4a(v + h, *(const int32_t *)(q8 + i), sum);
+    }
+    return sum;
+}
+
 __device__ static float dev_dot_q4_K_q8_K_block(const cuda_block_q4_K *x, const cuda_block_q8_K *y) {
     const float xd = dev_f16_to_f32(x->d);
     const float xmin = dev_f16_to_f32(x->dmin);
@@ -16406,6 +16438,31 @@ __device__ static float dev_dot_q4_K_q8_K_block(const cuda_block_q4_K *x, const 
         const uint32_t byte_off = (j >> 1u) * 32u;
         const int shift = (j & 1u) ? 4 : 0;
         isum += (int)sc * dev_dot_q4_32(x->qs + byte_off, y->qs + j * 32u, shift);
+    }
+    return y->d * xd * (float)isum - y->d * xmin * (float)summs;
+}
+
+/* Native q5_K x q8_K block dot, bit-exact vs the CPU ds4_vec_dot_q5_K_q8_K
+ * reference (same op order, int32 accumulation as dev_dot_q4_K_q8_K_block).
+ * q5_K adds a high-bit plane (qh) on top of the q4_K low-nibble layout. */
+__device__ static float dev_dot_q5_K_q8_K_block(const cuda_block_q5_K *x,
+                                                const cuda_block_q8_K *y) {
+    const float xd = dev_f16_to_f32(x->d);
+    const float xmin = dev_f16_to_f32(x->dmin);
+    int isum = 0;
+    int summs = 0;
+    /* 8 sub-blocks of 32, laid out exactly as q4_K: ql byte offset
+     * (j>>1)*32 with nibble shift 0/4; the q5_K high bit for sub-block j is
+     * bit j of the 32-byte qh plane; q8 activations at j*32. */
+    #pragma unroll
+    for (uint32_t j = 0; j < 8u; j++) {
+        uint8_t sc, m;
+        dev_q4_K_get_scale_min(j, x->scales, &sc, &m);
+        summs += (int)m * (int)(y->bsums[2u * j] + y->bsums[2u * j + 1u]);
+        const uint32_t byte_off = (j >> 1u) * 32u;
+        const int shift = (j & 1u) ? 4 : 0;
+        isum += (int)sc * dev_dot_q5_32(x->qs + byte_off, x->qh,
+                                        y->qs + j * 32u, shift, j);
     }
     return y->d * xd * (float)isum - y->d * xmin * (float)summs;
 }
@@ -16671,6 +16728,128 @@ __global__ static void q8_K_quantize_kernel(cuda_block_q8_K *out, const float *x
         yb->bsums[tid] = (int16_t)sum;
     }
     if (tid == 0) yb->d = 1.0f / iscale_s;
+}
+
+__global__ static void matmul_q4_K_q8_K_preq_warp8_kernel(
+        float *out,
+        const cuda_block_q4_K *w,
+        const cuda_block_q8_K *xq,
+        uint64_t in_dim,
+        uint64_t out_dim,
+        uint64_t kblocks) {
+    (void)in_dim;
+    const uint64_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
+    const uint64_t tok = (uint64_t)blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= out_dim) return;
+    const cuda_block_q4_K *wr = w + row * kblocks;
+    const cuda_block_q8_K *xr = xq + tok * kblocks;
+    float acc = 0.0f;
+    for (uint64_t b = lane; b < kblocks; b += 32u) {
+        acc += dev_dot_q4_K_q8_K_block(&wr[b], &xr[b]);
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) out[tok * out_dim + row] = acc;
+}
+
+__global__ static void matmul_q5_K_q8_K_preq_warp8_kernel(
+        float *out,
+        const cuda_block_q5_K *w,
+        const cuda_block_q8_K *xq,
+        uint64_t in_dim,
+        uint64_t out_dim,
+        uint64_t kblocks) {
+    (void)in_dim;
+    const uint64_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
+    const uint64_t tok = (uint64_t)blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= out_dim) return;
+    const cuda_block_q5_K *wr = w + row * kblocks;
+    const cuda_block_q8_K *xr = xq + tok * kblocks;
+    float acc = 0.0f;
+    for (uint64_t b = lane; b < kblocks; b += 32u) {
+        acc += dev_dot_q5_K_q8_K_block(&wr[b], &xr[b]);
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) out[tok * out_dim + row] = acc;
+}
+
+/* Fused q5_K qkv-pair: one q8_K activation quant shared across two q5_K weight
+ * matrices. Each row's block accumulation order is identical to the standalone
+ * matmul_q5_K_q8_K_preq_warp8_kernel, so out0/out1 are bit-exact vs running two
+ * separate q5_K matmuls; the fusion only removes the duplicate activation quant
+ * and one kernel launch. */
+__global__ static void matmul_q5_K_q8_K_pair_preq_warp8_kernel(
+        float *out0,
+        float *out1,
+        const cuda_block_q5_K *w0,
+        const cuda_block_q5_K *w1,
+        const cuda_block_q8_K *xq,
+        uint64_t out0_dim,
+        uint64_t out1_dim,
+        uint64_t kblocks) {
+    const uint64_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
+    const uint64_t tok = (uint64_t)blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= out0_dim && row >= out1_dim) return;
+    const cuda_block_q8_K *xr = xq + tok * kblocks;
+    const cuda_block_q5_K *wr0 = row < out0_dim ? w0 + row * kblocks : NULL;
+    const cuda_block_q5_K *wr1 = row < out1_dim ? w1 + row * kblocks : NULL;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint64_t b = lane; b < kblocks; b += 32u) {
+        const cuda_block_q8_K *xb = &xr[b];
+        if (wr0) acc0 += dev_dot_q5_K_q8_K_block(&wr0[b], xb);
+        if (wr1) acc1 += dev_dot_q5_K_q8_K_block(&wr1[b], xb);
+    }
+    acc0 = warp_sum_f32(acc0);
+    acc1 = warp_sum_f32(acc1);
+    if (lane == 0u) {
+        if (row < out0_dim) out0[tok * out0_dim + row] = acc0;
+        if (row < out1_dim) out1[tok * out1_dim + row] = acc1;
+    }
+}
+
+/* Fused q5_K attn-output expand + HC expansion (single decode token). The
+ * matmul half is bit-exact vs matmul_q5_K_q8_K_preq_warp8_kernel; the lane-0
+ * post-op mirrors matmul_q8_0_hc_expand_preq_warp8_kernel (has_add=0,
+ * has_owned=0) so the fused result equals the separate matmul + hc_expand. */
+__global__ static void matmul_q5_K_q8_K_hc_expand_preq_warp8_kernel(
+        float *out_hc,
+        float *block_out,
+        const float *residual_hc,
+        const float *split,
+        const cuda_block_q5_K *w,
+        const cuda_block_q8_K *xq,
+        uint64_t out_dim,
+        uint32_t n_embd,
+        uint32_t n_hc,
+        uint64_t kblocks) {
+    const uint64_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= out_dim) return;
+    const cuda_block_q5_K *wr = w + row * kblocks;
+    float acc = 0.0f;
+    for (uint64_t b = lane; b < kblocks; b += 32u) {
+        acc += dev_dot_q5_K_q8_K_block(&wr[b], &xq[b]);
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) {
+        const uint32_t d = (uint32_t)row;
+        block_out[d] = acc;
+        const float block_v = acc;
+        const float *post = split + n_hc;
+        const float *comb = split + 2u * n_hc;
+        for (uint32_t dst_hc = 0; dst_hc < n_hc; dst_hc++) {
+            float hc_acc = block_v * post[dst_hc];
+            for (uint32_t src_hc = 0; src_hc < n_hc; src_hc++) {
+                const float comb_v = comb[dst_hc + (uint64_t)src_hc * n_hc];
+                const float res_v = residual_hc[(uint64_t)src_hc * n_embd + d];
+                hc_acc += comb_v * res_v;
+            }
+            out_hc[(uint64_t)dst_hc * n_embd + d] = hc_acc;
+        }
+    }
 }
 
 /* Decode-only dual quantizer.  The Q8_0 half mirrors
@@ -26895,6 +27074,154 @@ extern "C" int ds4_gpu_matmul_quant_rows_scalar_tensor(
     return 0;
 }
 
+/* Native Q4_K/Q5_K dense matmul: quantize activations to q8_K then dot each
+ * output row against the native k-quant weight blocks. Reads the weight at
+ * its native bits/w (no f16 expansion), preserving the requant bytes/token
+ * win at decode. Handles any n_tok via grid.y. */
+static int cuda_matmul_kquant_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint32_t weight_type,
+        uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok) {
+    if (!out || !x || !model_map) return 0;
+    if (in_dim == 0u || out_dim == 0u || n_tok == 0u) return 0;
+    if ((in_dim % (uint64_t)CUDA_QK_K) != 0u) {
+        fprintf(stderr, "ds4: kquant matmul: in_dim %llu not a multiple of %u\n",
+                (unsigned long long)in_dim, (unsigned)CUDA_QK_K);
+        return 0;
+    }
+    const uint64_t kblocks = in_dim / (uint64_t)CUDA_QK_K;
+    uint64_t block_bytes;
+    if (weight_type == 12u)      block_bytes = sizeof(cuda_block_q4_K);
+    else if (weight_type == 13u) block_bytes = sizeof(cuda_block_q5_K);
+    else { fprintf(stderr, "ds4: kquant matmul: unsupported type %u\n", weight_type); return 0; }
+    if (out_dim > UINT64_MAX / (kblocks * block_bytes)) return 0;
+    const uint64_t weight_bytes = out_dim * kblocks * block_bytes;
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset) return 0;
+    if (x->bytes < n_tok * in_dim * sizeof(float) ||
+        out->bytes < n_tok * out_dim * sizeof(float)) return 0;
+    const int logical_tier = ds4_tensor_device_idx(out);
+    const char *wptr = cuda_resolve_weight_ptr(model_map, weight_offset,
+                                               weight_bytes, logical_tier,
+                                               weight_type == 12u ? "q4_K" : "q5_K");
+    if (!wptr) return 0;
+    const uint64_t xq_bytes = n_tok * kblocks * sizeof(cuda_block_q8_K);
+    cuda_block_q8_K *xq = (cuda_block_q8_K *)cuda_tmp_alloc_on(
+            logical_tier, xq_bytes, "kquant q8_K prequant");
+    if (!xq) return 0;
+    dim3 qgrid((unsigned)kblocks, (unsigned)n_tok, 1);
+    q8_K_quantize_kernel<<<qgrid, 256>>>(xq, (const float *)x->ptr,
+                                         (uint32_t)in_dim, (uint32_t)n_tok);
+    if (!cuda_ok(cudaGetLastError(), "kquant q8_K quantize launch")) return 0;
+    dim3 grid(((unsigned)out_dim + 7u) / 8u, (unsigned)n_tok, 1);
+    if (weight_type == 12u) {
+        matmul_q4_K_q8_K_preq_warp8_kernel<<<grid, 256>>>(
+                (float *)out->ptr, (const cuda_block_q4_K *)wptr, xq,
+                in_dim, out_dim, kblocks);
+    } else {
+        matmul_q5_K_q8_K_preq_warp8_kernel<<<grid, 256>>>(
+                (float *)out->ptr, (const cuda_block_q5_K *)wptr, xq,
+                in_dim, out_dim, kblocks);
+    }
+    return cuda_ok(cudaGetLastError(), "kquant matmul launch");
+}
+
+/* q5_K fused qkv-pair wrapper: quantize x->q8_K once, project against two q5_K
+ * weights. n_tok=1 in decode; grid.y handles any n_tok. */
+extern "C" int ds4_gpu_matmul_q5_K_pair_tensor(
+        ds4_gpu_tensor *out0, ds4_gpu_tensor *out1,
+        const void *model_map, uint64_t model_size,
+        uint64_t weight0_offset, uint64_t weight1_offset,
+        uint64_t in_dim, uint64_t out0_dim, uint64_t out1_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok) {
+    if (!out0 || !out1 || !x || !model_map) return 0;
+    if (in_dim == 0u || out0_dim == 0u || out1_dim == 0u || n_tok == 0u) return 0;
+    if ((in_dim % (uint64_t)CUDA_QK_K) != 0u) {
+        fprintf(stderr, "ds4: q5_K pair: in_dim %llu not a multiple of %u\n",
+                (unsigned long long)in_dim, (unsigned)CUDA_QK_K);
+        return 0;
+    }
+    const uint64_t kblocks = in_dim / (uint64_t)CUDA_QK_K;
+    const uint64_t bb = sizeof(cuda_block_q5_K);
+    if (out0_dim > UINT64_MAX / (kblocks * bb) ||
+        out1_dim > UINT64_MAX / (kblocks * bb)) return 0;
+    const uint64_t w0_bytes = out0_dim * kblocks * bb;
+    const uint64_t w1_bytes = out1_dim * kblocks * bb;
+    if (weight0_offset > model_size || w0_bytes > model_size - weight0_offset) return 0;
+    if (weight1_offset > model_size || w1_bytes > model_size - weight1_offset) return 0;
+    if (x->bytes < n_tok * in_dim * sizeof(float) ||
+        out0->bytes < n_tok * out0_dim * sizeof(float) ||
+        out1->bytes < n_tok * out1_dim * sizeof(float)) return 0;
+    const int logical_tier = ds4_tensor_device_idx(out0);
+    const char *w0 = cuda_resolve_weight_ptr(model_map, weight0_offset,
+                                             w0_bytes, logical_tier, "q5_K_pair0");
+    const char *w1 = cuda_resolve_weight_ptr(model_map, weight1_offset,
+                                             w1_bytes, logical_tier, "q5_K_pair1");
+    if (!w0 || !w1) return 0;
+    const uint64_t xq_bytes = n_tok * kblocks * sizeof(cuda_block_q8_K);
+    cuda_block_q8_K *xq = (cuda_block_q8_K *)cuda_tmp_alloc_on(
+            logical_tier, xq_bytes, "q5_K pair q8_K prequant");
+    if (!xq) return 0;
+    dim3 qgrid((unsigned)kblocks, (unsigned)n_tok, 1);
+    q8_K_quantize_kernel<<<qgrid, 256>>>(xq, (const float *)x->ptr,
+                                         (uint32_t)in_dim, (uint32_t)n_tok);
+    if (!cuda_ok(cudaGetLastError(), "q5_K pair q8_K quantize launch")) return 0;
+    const uint64_t max_out = out0_dim > out1_dim ? out0_dim : out1_dim;
+    dim3 grid(((unsigned)max_out + 7u) / 8u, (unsigned)n_tok, 1);
+    matmul_q5_K_q8_K_pair_preq_warp8_kernel<<<grid, 256>>>(
+            (float *)out0->ptr, (float *)out1->ptr,
+            (const cuda_block_q5_K *)w0, (const cuda_block_q5_K *)w1,
+            xq, out0_dim, out1_dim, kblocks);
+    return cuda_ok(cudaGetLastError(), "q5_K pair matmul launch");
+}
+
+/* q5_K fused attn-output expand + HC expansion wrapper (single decode token). */
+extern "C" int ds4_gpu_matmul_q5_K_hc_expand_tensor(
+        ds4_gpu_tensor *out_hc, ds4_gpu_tensor *block_out,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc) {
+    if (!out_hc || !block_out || !x || !residual_hc || !split || !model_map) return 0;
+    if (in_dim == 0u || out_dim == 0u || n_embd == 0u || n_hc == 0u) return 0;
+    if (out_dim != (uint64_t)n_embd) return 0;
+    if ((in_dim % (uint64_t)CUDA_QK_K) != 0u) {
+        fprintf(stderr, "ds4: q5_K hc_expand: in_dim %llu not a multiple of %u\n",
+                (unsigned long long)in_dim, (unsigned)CUDA_QK_K);
+        return 0;
+    }
+    const uint64_t kblocks = in_dim / (uint64_t)CUDA_QK_K;
+    const uint64_t bb = sizeof(cuda_block_q5_K);
+    if (out_dim > UINT64_MAX / (kblocks * bb)) return 0;
+    const uint64_t weight_bytes = out_dim * kblocks * bb;
+    const uint64_t hc_bytes = (uint64_t)n_hc * n_embd * sizeof(float);
+    const uint64_t split_bytes = (uint64_t)(2u * n_hc + n_hc * n_hc) * sizeof(float);
+    if (weight_offset > model_size || weight_bytes > model_size - weight_offset) return 0;
+    if (x->bytes < in_dim * sizeof(float) ||
+        block_out->bytes < out_dim * sizeof(float) ||
+        residual_hc->bytes < hc_bytes ||
+        split->bytes < split_bytes ||
+        out_hc->bytes < hc_bytes) return 0;
+    const int logical_tier = ds4_tensor_device_idx(out_hc);
+    const char *wptr = cuda_resolve_weight_ptr(model_map, weight_offset,
+                                               weight_bytes, logical_tier,
+                                               "q5_K_hc_expand");
+    if (!wptr) return 0;
+    const uint64_t xq_bytes = kblocks * sizeof(cuda_block_q8_K);
+    cuda_block_q8_K *xq = (cuda_block_q8_K *)cuda_tmp_alloc_on(
+            logical_tier, xq_bytes, "q5_K hc expand q8_K prequant");
+    if (!xq) return 0;
+    dim3 qgrid((unsigned)kblocks, 1u, 1);
+    q8_K_quantize_kernel<<<qgrid, 256>>>(xq, (const float *)x->ptr,
+                                         (uint32_t)in_dim, 1u);
+    if (!cuda_ok(cudaGetLastError(), "q5_K hc expand q8_K quantize launch")) return 0;
+    matmul_q5_K_q8_K_hc_expand_preq_warp8_kernel<<<((unsigned)out_dim + 7u) / 8u, 256>>>(
+            (float *)out_hc->ptr, (float *)block_out->ptr,
+            (const float *)residual_hc->ptr, (const float *)split->ptr,
+            (const cuda_block_q5_K *)wptr, xq, out_dim, n_embd, n_hc, kblocks);
+    return cuda_ok(cudaGetLastError(), "q5_K hc expand matmul launch");
+}
+
 extern "C" int ds4_gpu_matmul_quant_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -26914,6 +27241,11 @@ extern "C" int ds4_gpu_matmul_quant_tensor(
         return ds4_gpu_matmul_f16_tensor(out, model_map, model_size,
                                          weight_offset, in_dim, out_dim,
                                          x, n_tok);
+    case 12u:  /* Q4_K */
+    case 13u:  /* Q5_K */
+        return cuda_matmul_kquant_tensor(out, model_map, model_size,
+                                         weight_offset, weight_type,
+                                         in_dim, out_dim, x, n_tok);
     default:
         fprintf(stderr, "ds4: matmul_quant: unsupported type %u\n",
                 weight_type);
